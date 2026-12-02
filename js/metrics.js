@@ -6,157 +6,132 @@ const METRICS_CONFIG = {
   projectKey: "pk_arqingrenders_dcaa3154bde3"
 };
 
-/*
- * Shared metrics tracker body — DO NOT edit per-site copies of this logic
- * directly. Edit this template, then regenerate each site's
- * frontend/js/metrics.js (see generate_trackers.js).
- *
- * Expects a `METRICS_CONFIG` object to already be defined in an earlier
- * <script> block on the page:
- *
- *   const METRICS_CONFIG = {
- *     endpoint: "https://metrics.arqing-mexico.com",
- *     siteId: "arqingrenders",
- *     projectKey: "PUBLIC_PROJECT_KEY"
- *   };
- *
- * Sends events to the central metrics API's unified POST /events route.
- * Never throws, never blocks page rendering, never breaks navigation.
- */
+/* Arqing Renders tracker v2. No form events. Never sends form contents or arbitrary query parameters. */
 (function () {
-  if (typeof METRICS_CONFIG === 'undefined' || !METRICS_CONFIG.endpoint || !METRICS_CONFIG.siteId) {
-    return; // misconfigured include — fail silently, don't break the page
-  }
-  if (window.__metricsTrackerLoaded) return; // guard against double-inclusion
+  'use strict';
+  if (window.__metricsTrackerLoaded || typeof METRICS_CONFIG === 'undefined') return;
   window.__metricsTrackerLoaded = true;
-
+  const VERSION = 'arqing-2026-12.v1';
   const ENDPOINT = METRICS_CONFIG.endpoint.replace(/\/$/, '') + '/events';
-  const SITE_ID = METRICS_CONFIG.siteId;
-  const PROJECT_KEY = METRICS_CONFIG.projectKey;
-
-  const sessionId = sessionStorage.getItem('sid') ||
-    `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-  sessionStorage.setItem('sid', sessionId);
-
-  const pageLoadTime = Date.now();
-
-  function baseFields() {
-    const fields = {
-      site_id: SITE_ID,
-      project_key: PROJECT_KEY,
-      session_id: sessionId,
-      path: location.pathname,
-      referrer: document.referrer || null,
-      viewport: `${window.innerWidth}x${window.innerHeight}`,
-      device: /mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop'
-    };
-
-    const params = new URLSearchParams(location.search);
-    if (params.has('utm_source')) {
-      fields.utm = {
-        source: params.get('utm_source'),
-        medium: params.get('utm_medium'),
-        campaign: params.get('utm_campaign')
-      };
+  const GAP = 30 * 60 * 1000, CAP = 1800;
+  const memory = {};
+  function read(key) { try { return localStorage.getItem(key); } catch (_) { return memory[key] || null; } }
+  function write(key, value) { memory[key] = value; try { localStorage.setItem(key, value); } catch (_) {} }
+  function id() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    if (window.crypto && window.crypto.getRandomValues) {
+      return Array.from(window.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
     }
-    return fields;
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   }
-
-  function send(event, extra = {}) {
-    const payload = { event, ...baseFields(), ...extra };
+  let visitor = read('arqing.visitor_id'), fresh = !visitor;
+  if (!visitor) { visitor = id(); write('arqing.visitor_id', visitor); }
+  const params = new URLSearchParams(location.search);
+  if (params.get('internal') === '1') write('arqing.internal', '1');
+  if (params.get('internal') === '0') write('arqing.internal', '0');
+  function campaign() {
+    const result = {};
+    params.forEach((value, key) => { if (/^utm_[a-z0-9_]{1,40}$/.test(key) || key === 'ref') result[key] = value.slice(0, 128); });
+    return result;
+  }
+  function loadSession() {try { return JSON.parse(read('arqing.session') || 'null'); } catch (_) { return null; }}
+  let session = loadSession();
+  function newSession() {
+    return {id: id(), last: Date.now(), landing: location.pathname, referrer: document.referrer || null,
+      query: campaign(), is_new: fresh};
+  }
+  if (!session || !session.id || Date.now() - session.last >= GAP) session = newSession();
+  else session.last = Date.now();
+  write('arqing.session', JSON.stringify(session));
+  let pageId = id(), total = 0, visibleSince = document.visibilityState === 'visible' ? performance.now() : null;
+  let sequence = 0, lastSent = -1, maxScroll = 0;
+  function visibleSeconds() {
+    return Math.min(CAP, total + (visibleSince === null ? 0 : Math.max(0, performance.now() - visibleSince) / 1000));
+  }
+  function base() {
+    const query = campaign();
+    // Campaign persists for the session; direct page navigation does not lose attribution.
+    const attributed = Object.keys(query).length ? query : session.query || {};
+    return {site_id: METRICS_CONFIG.siteId, project_key: METRICS_CONFIG.projectKey,
+      tracker_version: VERSION, visitor_id: visitor, page_view_id: pageId,
+      session_id: session.id, path: location.pathname, landing_page: session.landing,
+      referrer: document.referrer || null, language: navigator.language || document.documentElement.lang || null,
+      viewport: window.innerWidth + 'x' + window.innerHeight,
+      device: /mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop',
+      query: attributed, utm: {source: attributed.utm_source, medium: attributed.utm_medium, campaign: attributed.utm_campaign},
+      webdriver: navigator.webdriver === true, headless: /HeadlessChrome|PhantomJS/i.test(navigator.userAgent),
+      is_new: session.is_new === true, is_internal: read('arqing.internal') === '1'};
+  }
+  function send(event, extra, beacon) {
     try {
-      fetch(ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        keepalive: true
-      }).catch(() => {});
-    } catch (_) {
-      // never let a tracking failure affect the page
+      const body = JSON.stringify(Object.assign({event}, base(), extra || {}));
+      if (beacon && navigator.sendBeacon && navigator.sendBeacon(ENDPOINT, body)) return;
+      fetch(ENDPOINT, {method: 'POST', headers: {'Content-Type': 'text/plain;charset=UTF-8'}, body, keepalive: true}).catch(() => {});
+    } catch (_) { /* Collection must never interrupt navigation. */ }
+  }
+  function flush() {
+    const value = Math.round(visibleSeconds() * 1000) / 1000;
+    if (value === lastSent) return;
+    lastSent = value;
+    send('page_exit', {visible_seconds: value, time_spent: Math.round(value), visibility_sequence: ++sequence}, true);
+  }
+  let lastActivityWrite = 0;
+  function activity() {
+    if (document.visibilityState !== 'visible') return;
+    const now = Date.now();
+    if (now - lastActivityWrite < 1000) return;
+    const shared = loadSession();
+    if (now - session.last >= GAP || (shared && shared.id !== session.id)) {
+      flush();
+      fresh = false;
+      session = shared && now - shared.last < GAP ? shared : newSession();
+      pageId = id(); total = 0; visibleSince = performance.now(); sequence = 0; lastSent = -1; maxScroll = 0;
+      send('page_view');
     }
+    session.last = now; write('arqing.session', JSON.stringify(session)); lastActivityWrite = now;
   }
-
-  function sendBeacon(event, extra = {}) {
-    const payload = { event, ...baseFields(), ...extra };
-    try {
-      if (navigator.sendBeacon) {
-        // Deliberately a plain string, NOT a Blob with type "application/json".
-        // A plain string defaults to "text/plain;charset=UTF-8", which is a
-        // CORS-simple content type — no preflight OPTIONS round-trip needed.
-        // A JSON-typed Blob is NOT CORS-simple, so during page unload
-        // (beforeunload/pagehide) there may not be time for the browser to
-        // complete a preflight before the page is torn down, silently
-        // dropping the beacon. The backend accepts this as text/plain and
-        // JSON.parse()s it through the same validation pipeline.
-        const ok = navigator.sendBeacon(ENDPOINT, JSON.stringify(payload));
-        if (ok) return;
-      }
-    } catch (_) {
-      // fall through to fetch fallback
-    }
-    send(event, extra); // fallback when sendBeacon is unavailable/fails
-  }
-
-  window.metricSend = send;
-
-  // --- Page view (once per page load, all real pages) ---
-  let pageViewSent = false;
-  function sendPageViewOnce() {
-    if (pageViewSent) return;
-    pageViewSent = true;
-    send('page_view');
-  }
-  if (document.readyState === 'complete' || document.readyState === 'interactive') {
-    sendPageViewOnce();
-  } else {
-    document.addEventListener('DOMContentLoaded', sendPageViewOnce);
-  }
-
-  // --- Time on page (on exit), via sendBeacon ---
-  window.addEventListener('beforeunload', () => {
-    const timeSpent = Math.round((Date.now() - pageLoadTime) / 1000);
-    sendBeacon('page_exit', { time_spent: timeSpent });
+  window.metricSend = function (event, extra) {
+    // Existing quote interaction hooks remain supported. No synthetic form tracking.
+    activity(); send(event, extra, true);
+  };
+  send('page_view');
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      total = visibleSeconds(); visibleSince = null; flush();
+    } else { activity(); visibleSince = performance.now(); }
   });
-
-  // --- Scroll depth (25/50/75/100%) ---
-  let maxScroll = 0;
-  window.addEventListener(
-    'scroll',
-    () => {
-      const scrollable = document.documentElement.scrollHeight - window.innerHeight;
-      if (scrollable <= 0) return;
-      const scrollPercent = Math.round((window.scrollY / scrollable) * 100);
-      if (scrollPercent > maxScroll) {
-        maxScroll = scrollPercent;
-        if ([25, 50, 75, 100].includes(scrollPercent)) {
-          send('interaction', { interaction_event: 'scroll-depth', depth: scrollPercent });
-        }
-      }
-    },
-    { passive: true }
-  );
-
-  // --- Rage clicks + external link clicks ---
-  let clickCount = 0;
-  let clickTimer;
-
-  document.addEventListener('click', (e) => {
-    clickCount++;
-    clearTimeout(clickTimer);
-    clickTimer = setTimeout(() => { clickCount = 0; }, 1000);
-
-    if (clickCount >= 4) {
-      send('interaction', {
-        interaction_event: 'rage-click',
-        element: e.target.tagName,
-        class: e.target.className
-      });
-      clickCount = 0;
+  window.addEventListener('pagehide', () => { total = visibleSeconds(); visibleSince = null; flush(); });
+  window.addEventListener('pageshow', e => {
+    if (e.persisted) { activity(); if (document.visibilityState === 'visible') visibleSince = performance.now(); }
+  });
+  // Periodic cumulative checkpoints cover browsers killed without a final pagehide.
+  // They do not extend the inactivity session. Export uses max per page_view_id, never a sum.
+  setInterval(() => { if (document.visibilityState === 'visible') flush(); }, 60000);
+  for (const event of ['pointerdown', 'keydown', 'touchstart']) document.addEventListener(event, activity, {passive: true});
+  window.addEventListener('scroll', () => {
+    activity();
+    const height = document.documentElement.scrollHeight - window.innerHeight;
+    if (height <= 0) return;
+    const percent = Math.min(100, Math.round(window.scrollY / height * 100));
+    for (const threshold of [25, 50, 75, 100]) {
+      if (percent >= threshold && maxScroll < threshold) send('interaction', {interaction_event: 'scroll-depth', depth: threshold});
     }
-
-    const link = e.target.closest('a[href]');
-    if (link && link.hostname && link.hostname !== location.hostname) {
-      send('interaction', { interaction_event: 'external-link', target: link.href });
-    }
+    maxScroll = Math.max(maxScroll, percent);
+  }, {passive: true});
+  let clicks = 0, clickTimer;
+  document.addEventListener('click', e => {
+    activity();
+    clicks++; clearTimeout(clickTimer); clickTimer = setTimeout(() => { clicks = 0; }, 1000);
+    if (clicks >= 4) { send('interaction', {interaction_event: 'rage-click', element: e.target.tagName}, true); clicks = 0; }
+    const link = e.target.closest && e.target.closest('a[href]'); if (!link) return;
+    let url; try { url = new URL(link.href, location.href); } catch (_) { return; }
+    let kind = null;
+    if (url.protocol === 'mailto:') kind = 'mailto-click';
+    else if (url.protocol === 'tel:') kind = 'phone-click';
+    else if (/(^|\.)(wa\.me|whatsapp\.com)$/.test(url.hostname)) kind = 'whatsapp-click';
+    else if (/\.pdf$/i.test(url.pathname)) kind = 'pdf-download';
+    else if (link.dataset.metricsAction === 'booking' || /(^|\.)(calendly\.com|cal\.com|acuityscheduling\.com)$/.test(url.hostname)) kind = 'booking-click';
+    else if (url.hostname && url.hostname !== location.hostname) kind = 'external-link';
+    if (kind) send('interaction', {interaction_event: kind, target: url.href}, true);
   });
 })();
